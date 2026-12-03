@@ -303,6 +303,9 @@ impl ReportStore {
         if let Some(aircraft) = &query.aircraft_id {
             builder.push(" AND aircraft_id = ").push_bind(aircraft);
         }
+        if let Some(flight) = &query.flight_id {
+            builder.push(" AND flight_id = ").push_bind(flight);
+        }
         builder.push(" ORDER BY simulated_at, tick_id LIMIT ").push_bind(limit);
         builder.push(" OFFSET ").push_bind(offset);
         builder.build_query_as::<Report>().fetch_all(&self.pool).await
@@ -409,6 +412,9 @@ impl Report {
 pub struct ReportQuery {
     pub run_id: String,
     pub aircraft_id: Option<String>,
+    /// Only reports for this flight designator (e.g. CNA100). An aircraft flies
+    /// many flights in a run, so this is how to fetch just one leg's track.
+    pub flight_id: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }

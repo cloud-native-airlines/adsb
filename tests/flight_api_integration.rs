@@ -13,9 +13,14 @@ use sqlx::{
 use std::{
     env,
     str::FromStr,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tower::ServiceExt;
+
+// Tests run in parallel in one process and the clock can tick coarsely, so a
+// counter keeps each test's schema name unique.
+static SCHEMA_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct TestDb {
     store: FlightStore,
@@ -38,7 +43,8 @@ impl TestDb {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let schema = format!("adsb_test_{}_{}", std::process::id(), suffix);
+        let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let schema = format!("adsb_test_{}_{}_{}", std::process::id(), suffix, seq);
         sqlx::query(&format!("CREATE SCHEMA {schema}"))
             .execute(&admin)
             .await
@@ -182,6 +188,96 @@ fn sample(id: &str, aircraft: &str, destination: &str) -> Value {
         "scheduled_arrival":"2026-10-06T09:30:00Z",
         "actual_arrival":null,
         "aircraft":aircraft
+    })
+}
+
+#[tokio::test]
+async fn report_history_can_be_scoped_to_one_flight() {
+    let Some(db) = TestDb::setup().await else {
+        eprintln!("skipping PostgreSQL API test; set ADSB_TEST_DATABASE_URL");
+        return;
+    };
+    let router = app(AppState {
+        store: db.store.clone(),
+        reports: ReportStore::new(db.store.pool().clone()),
+        airports: AirportStore::new(db.store.pool().clone()),
+    });
+
+    // One aircraft flies two flights (an out-and-back); another flies its own.
+    for (aircraft, flight, tick) in [
+        ("N100CA", "CNA100", 1),
+        ("N100CA", "CNA100", 2),
+        ("N100CA", "CNA101", 3),
+        ("N101CA", "CNA200", 1),
+    ] {
+        let (status, _) = send(
+            &router,
+            "POST",
+            "/api/v1/reports",
+            Some(report(aircraft, flight, tick)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    let ticks = |body: &Value| -> Vec<i64> {
+        body["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["tick_id"].as_i64().unwrap())
+            .collect()
+    };
+
+    let (status, body) = send(&router, "GET", "/api/v1/reports?run_id=run-1&aircraft_id=N100CA", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ticks(&body), vec![1, 2, 3]);
+
+    let (status, body) = send(
+        &router,
+        "GET",
+        "/api/v1/reports?run_id=run-1&aircraft_id=N100CA&flight_id=CNA100",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ticks(&body), vec![1, 2]);
+
+    let (_, body) = send(
+        &router,
+        "GET",
+        "/api/v1/reports?run_id=run-1&aircraft_id=N100CA&flight_id=CNA101",
+        None,
+    )
+    .await;
+    assert_eq!(ticks(&body), vec![3]);
+
+    let (_, body) = send(
+        &router,
+        "GET",
+        "/api/v1/reports?run_id=run-1&aircraft_id=N100CA&flight_id=CNA999",
+        None,
+    )
+    .await;
+    assert!(ticks(&body).is_empty());
+
+    db.cleanup().await;
+}
+
+fn report(aircraft: &str, flight: &str, tick: i64) -> Value {
+    json!({
+        "report_id": format!("run-1-{aircraft}-{tick:06}"),
+        "run_id": "run-1",
+        "tick_id": tick,
+        "aircraft_id": aircraft,
+        "flight_id": flight,
+        "simulated_at": format!("2026-10-06T14:{tick:02}:00Z"),
+        "latitude": 43.45,
+        "longitude": -90.55,
+        "altitude_m": 10668.0,
+        "ground_speed_mps": 199.0,
+        "heading_deg": 127.0,
+        "status": "flying"
     })
 }
 
